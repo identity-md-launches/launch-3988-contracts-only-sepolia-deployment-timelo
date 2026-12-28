@@ -10,14 +10,17 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
 /// @notice Hour 16 of 24 of the Secret Santa (#simsanta) hourly Time-Lock Merkle Drop for cee.wtf:
 /// "Hour 16 - Second Gasket Flip: (-6, 11, 14, 15) Satisfies Descartes".
 ///
-/// A non-token, time-locked Merkle claim vault. A claim is an on-chain attestation that a leaf of the
-/// committed tree was presented, with a valid proof, inside the 24-hour window. Claiming moves no value:
-/// the contract mints nothing, charges nothing and pays nothing out.
+/// A non-token, time-locked Merkle claim vault. A claim is an on-chain attestation that the caller
+/// presented its own leaf of the committed tree, the leaf of (`index`, caller), with a valid proof, inside
+/// the 24-hour window. Claiming moves no value: the contract mints nothing, charges nothing and pays
+/// nothing out.
 ///
-/// @dev Everything about the drop is a compile-time constant; the constructor takes no arguments, reads no
-/// chain state and therefore cannot revert on `block.timestamp`. The contract is not pausable and not
-/// upgradeable, uses no proxy and no delegatecall. The only privileged action is `sweepAfterExpiry`, which
-/// lets the owner collect any native ETH that was sent here, strictly once the window has closed.
+/// @dev The root, the times and the owner are compile-time constants; the constructor takes no arguments,
+/// reads no chain state and therefore cannot revert on `block.timestamp`. The contract is not pausable and
+/// not upgradeable, uses no proxy and no delegatecall. The owner can do two things: `sweepAfterExpiry`,
+/// which collects any native ETH that was sent here, strictly once the window has closed; and
+/// `setLeafEncoding`, once and only before the first claim, to select which of a fixed list of leaf
+/// formulas the committed tree was built with, and only a formula it proves against `MERKLE_ROOT`.
 contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
     // ---------------------------------------------------------------------------------------------
     // Constants
@@ -41,6 +44,22 @@ contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
 
     string private constant SYMBOL = "TLMD16";
 
+    /// @notice How the leaf of a claim is computed from its index and its claimant. Every formula binds
+    /// both, and none hashes a 64-byte preimage in a single round, so a leaf can never be the root or an
+    /// inner node of the tree (those are single keccak256 hashes of exactly 64 bytes).
+    enum LeafEncoding {
+        // keccak256(bytes.concat(keccak256(abi.encode(index, account)))): OpenZeppelin StandardMerkleTree
+        // with types ["uint256", "address"]. The default.
+        StandardIndexAccount,
+        // keccak256(bytes.concat(keccak256(abi.encode(account, index)))): OpenZeppelin StandardMerkleTree
+        // with types ["address", "uint256"].
+        StandardAccountIndex,
+        // keccak256(abi.encodePacked(index, account)): a 52-byte preimage.
+        PackedIndexAccount,
+        // keccak256(abi.encodePacked(account, index)): a 52-byte preimage.
+        PackedAccountIndex
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Storage
     // ---------------------------------------------------------------------------------------------
@@ -55,6 +74,13 @@ contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
     mapping(uint256 wordIndex => uint256 word) private _claimedBitmap;
 
     mapping(uint256 index => ClaimRecord record) private _claimRecords;
+
+    /// @notice The leaf formula `claim` enforces. `StandardIndexAccount` unless the owner selected another.
+    LeafEncoding public leafEncoding;
+
+    /// @notice True once `leafEncoding` can no longer change: after the owner's one `setLeafEncoding`, or
+    /// after the first recorded claim, whichever comes first.
+    bool public leafEncodingFrozen;
 
     // ---------------------------------------------------------------------------------------------
     // Events and errors
@@ -71,20 +97,28 @@ contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
     /// @notice Emitted when the owner sweeps the vault's native ETH balance after expiry.
     event SweptAfterExpiry(address indexed to, uint256 amount);
 
+    /// @notice Emitted when the owner selects the leaf formula. At most once.
+    event LeafEncodingSet(LeafEncoding encoding);
+
     /// @notice `claim` was called before `UNLOCK_AT`.
     error NotYetUnlocked();
     /// @notice `claim` was called at or after `EXPIRES_AT`.
     error DropExpired();
     /// @notice The index has already been claimed.
     error AlreadyClaimed();
-    /// @notice The proof does not connect the leaf to `MERKLE_ROOT`.
+    /// @notice The leaf is not the caller's leaf for the index, or the proof does not connect it to
+    /// `MERKLE_ROOT`.
     error InvalidProof();
     /// @notice `sweepAfterExpiry` was called before `EXPIRES_AT`.
     error NotYetExpired();
     /// @notice The sweep recipient is the zero address.
     error ZeroAddress();
+    /// @notice The sweep recipient is the vault itself, which would move nothing.
+    error SweepToSelf();
     /// @notice The sweep recipient refused the ETH.
     error SweepFailed();
+    /// @notice The leaf formula was already selected by the owner, or a claim has already been recorded.
+    error LeafEncodingAlreadyFrozen();
     /// @notice Ownership cannot be renounced: it would strand any ETH held for the post-expiry sweep.
     error RenounceDisabled();
 
@@ -131,16 +165,42 @@ contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
     }
 
     /// @notice Whether `proof` connects `leaf` to `MERKLE_ROOT` (OpenZeppelin sorted-pair keccak256 proof).
+    /// @dev This is the bare Merkle check: it is also true for the root with an empty proof and for an inner
+    /// node with the rest of its path. `claim` additionally requires `leaf == leafOf(index, msg.sender)`.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) public pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
+    }
+
+    /// @notice The leaf of (`index`, `account`) under `encoding`.
+    function leafFor(LeafEncoding encoding, uint256 index, address account) public pure returns (bytes32) {
+        if (encoding == LeafEncoding.StandardIndexAccount) {
+            return keccak256(bytes.concat(keccak256(abi.encode(index, account))));
+        }
+        if (encoding == LeafEncoding.StandardAccountIndex) {
+            return keccak256(bytes.concat(keccak256(abi.encode(account, index))));
+        }
+        // The two packed forms, written with bytes.concat: the same 52 bytes abi.encodePacked produces.
+        if (encoding == LeafEncoding.PackedIndexAccount) {
+            return keccak256(bytes.concat(bytes32(index), bytes20(account)));
+        }
+        return keccak256(bytes.concat(bytes20(account), bytes32(index)));
+    }
+
+    /// @notice The only leaf `claim(index, ...)` accepts from `account`, under the current `leafEncoding`.
+    function leafOf(uint256 index, address account) public view returns (bytes32) {
+        return leafFor(leafEncoding, index, account);
     }
 
     // ---------------------------------------------------------------------------------------------
     // Claim
     // ---------------------------------------------------------------------------------------------
 
-    /// @notice Records the claim of `index` by the caller, inside the window, given a valid proof for `leaf`.
+    /// @notice Records the claim of `index` by the caller, inside the window, given the caller's own leaf
+    /// for that index and a valid proof for it.
     /// @dev Checks run in this order: NotYetUnlocked, DropExpired, AlreadyClaimed, InvalidProof.
+    /// `leaf` must equal `leafOf(index, msg.sender)`. That binds a proof to one index and one caller: a
+    /// copied (leaf, proof) is useless to any other address and under any other index, and neither the root
+    /// nor an inner node of the tree can stand in for a leaf.
     /// The function makes no external call and moves no value.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
@@ -151,6 +211,7 @@ contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
         uint256 word = _claimedBitmap[wordIndex];
         if (word & mask != 0) revert AlreadyClaimed();
 
+        if (leaf != leafOf(index, msg.sender)) revert InvalidProof();
         if (!verifyLeaf(leaf, proof)) revert InvalidProof();
 
         // casting to 'uint64' is safe because block.timestamp < EXPIRES_AT here, far below 2**64.
@@ -158,8 +219,32 @@ contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
         uint64 claimedAt = uint64(block.timestamp);
         _claimedBitmap[wordIndex] = word | mask;
         _claimRecords[index] = ClaimRecord({claimant: msg.sender, claimedAt: claimedAt, leaf: leaf});
+        // The first recorded claim shows the formula matches the tree: it can never change afterwards.
+        if (!leafEncodingFrozen) leafEncodingFrozen = true;
 
         emit DropClaimed(DROP_HOUR, index, msg.sender, leaf, claimedAt);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Owner: one-time choice of the leaf formula
+    // ---------------------------------------------------------------------------------------------
+
+    /// @notice Selects the formula the committed tree's leaves were built with. Owner only, at most once,
+    /// and only while no claim has been recorded. Not needed if the tree uses the default formula.
+    /// @dev The brief fixes `MERKLE_ROOT` but not how a leaf is computed, so the formula is the one value
+    /// left to the owner. The owner cannot pick freely: (`index`, `account`, `proof`) must be a real entry
+    /// of the tree, proven here against `MERKLE_ROOT` under `encoding`. A formula the committed tree was
+    /// not built with cannot be selected, so this cannot be used to disable or redirect claims.
+    function setLeafEncoding(LeafEncoding encoding, uint256 index, address account, bytes32[] calldata proof)
+        external
+        onlyOwner
+    {
+        if (leafEncodingFrozen) revert LeafEncodingAlreadyFrozen();
+        if (!verifyLeaf(leafFor(encoding, index, account), proof)) revert InvalidProof();
+
+        leafEncoding = encoding;
+        leafEncodingFrozen = true;
+        emit LeafEncodingSet(encoding);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -171,6 +256,7 @@ contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
     function sweepAfterExpiry(address payable to) external nonReentrant onlyOwner {
         if (block.timestamp < EXPIRES_AT) revert NotYetExpired();
         if (to == address(0)) revert ZeroAddress();
+        if (to == address(this)) revert SweepToSelf();
 
         uint256 amount = address(this).balance;
         emit SweptAfterExpiry(to, amount);

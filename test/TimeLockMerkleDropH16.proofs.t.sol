@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.24;
 
-import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH16} from "../src/TimeLockMerkleDropH16.sol";
+import {MerkleFixture} from "./utils/MerkleFixture.sol";
 
 /// @notice Exercises the compiled claim code with real multi-leaf Merkle proofs.
 ///
 /// @dev The tree behind the production MERKLE_ROOT is not in this repository, so no real proof against it
-/// can be built here. These tests take the runtime bytecode exactly as compiled, replace the 32-byte root
-/// constant with the root of a tree built in the test, and place the result at a fresh address with
-/// `vm.etch`. Every other byte is the production code, so the proof walk, the bitmap, the records and the
-/// time lock that run here are the ones that will be deployed.
+/// can be built here. These tests deploy the contract, replace only the 32-byte root constant of its
+/// runtime with the root of a tree built in the test (MerkleFixture), and claim against that. Every other
+/// byte is the production code, so the leaf binding, the proof walk, the bitmap, the records and the time
+/// lock that run here are the ones that will be deployed.
 ///
-/// The leaf encoding used below, keccak256(bytes.concat(keccak256(abi.encode(index, account)))), is an
-/// illustration only: the contract takes the leaf as an opaque bytes32 and the real encoding is whatever
-/// the publisher of the tree used.
-contract TimeLockMerkleDropH16ProofsTest is Test {
+/// Leaves are built with the contract's default formula,
+/// keccak256(bytes.concat(keccak256(abi.encode(index, account)))), written out independently in the
+/// fixture. The other formulas are covered in TimeLockMerkleDropH16.encoding.t.sol.
+contract TimeLockMerkleDropH16ProofsTest is MerkleFixture {
     uint256 internal constant UNLOCK_AT = 1_798_707_600;
     uint256 internal constant EXPIRES_AT = 1_798_794_000;
     bytes32 internal constant ROOT = 0x05eb6cadd39c90a55c030f3a1026ed500c93b7bf2146f0ed56d5f678427ce825;
@@ -33,75 +33,12 @@ contract TimeLockMerkleDropH16ProofsTest is Test {
             leaves.push(_leaf(i, accounts[i]));
         }
         (treeRoot,) = _tree(leaves, 0);
-        drop = _dropWithRoot(treeRoot);
+        drop = _deployWithRoot(treeRoot);
     }
 
     // ---------------------------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------------------------
-
-    function _leaf(uint256 index, address account) internal pure returns (bytes32) {
-        return keccak256(bytes.concat(keccak256(abi.encode(index, account))));
-    }
-
-    function _hashPair(bytes32 a, bytes32 b) internal pure returns (bytes32) {
-        return a < b ? keccak256(abi.encode(a, b)) : keccak256(abi.encode(b, a));
-    }
-
-    /// @dev Sorted-pair keccak256 tree; an unpaired node is carried up unchanged. Returns the root and the
-    /// proof for `nodes[target]`.
-    function _tree(bytes32[] memory nodes, uint256 target)
-        internal
-        pure
-        returns (bytes32 root, bytes32[] memory proof)
-    {
-        bytes32[] memory level = nodes;
-        bytes32[] memory siblings = new bytes32[](64);
-        uint256 count;
-        uint256 position = target;
-        while (level.length > 1) {
-            uint256 n = level.length;
-            bytes32[] memory up = new bytes32[]((n + 1) / 2);
-            for (uint256 i; i < n; i += 2) {
-                up[i / 2] = i + 1 < n ? _hashPair(level[i], level[i + 1]) : level[i];
-            }
-            uint256 sibling = position ^ 1;
-            if (sibling < n) siblings[count++] = level[sibling];
-            position /= 2;
-            level = up;
-        }
-        root = level[0];
-        proof = new bytes32[](count);
-        for (uint256 i; i < count; ++i) {
-            proof[i] = siblings[i];
-        }
-    }
-
-    /// @dev The production runtime with only its MERKLE_ROOT constant replaced.
-    function _dropWithRoot(bytes32 newRoot) internal returns (TimeLockMerkleDropH16 patched) {
-        bytes memory code = address(new TimeLockMerkleDropH16()).code;
-        uint256 replaced;
-        for (uint256 i; i + 32 <= code.length; ++i) {
-            bytes32 word;
-            assembly ("memory-safe") {
-                word := mload(add(add(code, 32), i))
-            }
-            if (word != ROOT) continue;
-            assembly ("memory-safe") {
-                mstore(add(add(code, 32), i), newRoot)
-            }
-            ++replaced;
-            i += 31;
-        }
-        assertGt(replaced, 0, "root constant not found in runtime");
-
-        address at = address(uint160(uint256(keccak256(abi.encode("patched drop", newRoot)))));
-        vm.etch(at, code);
-        patched = TimeLockMerkleDropH16(payable(at));
-        assertEq(patched.MERKLE_ROOT(), newRoot);
-        assertEq(patched.UNLOCK_AT(), UNLOCK_AT);
-        assertEq(patched.EXPIRES_AT(), EXPIRES_AT);
-    }
 
     function _proof(uint256 i) internal view returns (bytes32[] memory proof) {
         (, proof) = _tree(leaves, i);
@@ -161,15 +98,23 @@ contract TimeLockMerkleDropH16ProofsTest is Test {
     function test_proofOfAnotherLeafIsRejected() public {
         vm.warp(UNLOCK_AT);
         vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
+        vm.prank(accounts[0]);
         drop.claim(0, leaves[0], _proof(3));
         assertFalse(drop.verifyLeaf(leaves[0], _proof(3)));
     }
 
     function test_leafOutsideTheTreeIsRejected() public {
         vm.warp(UNLOCK_AT);
-        bytes32 outsider = _leaf(0, makeAddr("outsider"));
+        address outsider = makeAddr("outsider");
+        // Its own, correctly formed leaf for index 0 is simply not in the tree.
         vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
-        drop.claim(0, outsider, _proof(0));
+        vm.prank(outsider);
+        drop.claim(0, _leaf(0, outsider), _proof(0));
+        // And a leaf that is in the tree is not the outsider's.
+        vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
+        vm.prank(outsider);
+        drop.claim(0, leaves[0], _proof(0));
+        assertFalse(drop.isClaimed(0));
     }
 
     function test_truncatedAndExtendedProofsAreRejected() public {
@@ -184,12 +129,17 @@ contract TimeLockMerkleDropH16ProofsTest is Test {
         }
         longer[proof.length] = keccak256("extra sibling");
 
+        vm.startPrank(accounts[0]);
         vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
         drop.claim(0, leaves[0], shorter);
         vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
         drop.claim(0, leaves[0], longer);
         vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
         drop.claim(0, leaves[0], new bytes32[](0));
+        // The untouched proof still claims.
+        drop.claim(0, leaves[0], proof);
+        vm.stopPrank();
+        assertTrue(drop.isClaimed(0));
     }
 
     /// @dev The production root means nothing to a contract carrying another root, and the reverse.
@@ -201,6 +151,7 @@ contract TimeLockMerkleDropH16ProofsTest is Test {
         TimeLockMerkleDropH16 production = new TimeLockMerkleDropH16();
         assertFalse(production.verifyLeaf(leaves[0], _proof(0)));
         vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
+        vm.prank(accounts[0]);
         production.claim(0, leaves[0], _proof(0));
     }
 
@@ -209,21 +160,26 @@ contract TimeLockMerkleDropH16ProofsTest is Test {
         pick = bound(pick, 0, size - 1);
         timestamp = bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1);
 
+        // Sparse, arbitrary indices and holders: entry i is (index_i, holder_i).
         bytes32[] memory nodes = new bytes32[](size);
+        uint256 index;
+        address holder;
         for (uint256 i; i < size; ++i) {
-            nodes[i] = keccak256(abi.encode(seed, i));
+            uint256 entryIndex = uint256(keccak256(abi.encode(seed, i, "index")));
+            address entryHolder = address(uint160(uint256(keccak256(abi.encode(seed, i, "holder")))));
+            nodes[i] = _leaf(entryIndex, entryHolder);
+            if (i == pick) (index, holder) = (entryIndex, entryHolder);
         }
         (bytes32 root, bytes32[] memory proof) = _tree(nodes, pick);
-        TimeLockMerkleDropH16 patched = _dropWithRoot(root);
+        TimeLockMerkleDropH16 patched = _deployWithRoot(root);
 
         vm.warp(timestamp);
-        address claimant = makeAddr("claimant");
-        vm.prank(claimant);
-        patched.claim(pick, nodes[pick], proof);
+        vm.prank(holder);
+        patched.claim(index, nodes[pick], proof);
 
-        assertTrue(patched.isClaimed(pick));
-        (address recorded, bytes32 leaf, uint64 claimedAt) = patched.claimRecord(pick);
-        assertEq(recorded, claimant);
+        assertTrue(patched.isClaimed(index));
+        (address recorded, bytes32 leaf, uint64 claimedAt) = patched.claimRecord(index);
+        assertEq(recorded, holder);
         assertEq(leaf, nodes[pick]);
         assertEq(claimedAt, timestamp);
     }
@@ -247,34 +203,75 @@ contract TimeLockMerkleDropH16ProofsTest is Test {
 
         vm.warp(UNLOCK_AT);
         vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
+        vm.prank(accounts[pick]);
         drop.claim(pick, leaf, _proof(pick));
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Known properties of the specified interface (README "Known properties")
+    // A proof belongs to one index and one caller
     // ---------------------------------------------------------------------------------------------
 
-    /// @dev The contract is given a ready-made leaf, so it cannot tie it to the index or to the caller.
-    /// Whoever holds a valid (leaf, proof) can record it under any free index, from any address.
-    function test_knownProperty_leafIsNotBoundToIndexOrCaller() public {
+    /// @dev Whoever copies a valid (leaf, proof) from a pending transaction or a published proof file can
+    /// do nothing with it: not at the holder's index, not at a free index, not at another holder's index.
+    function test_copiedProofClaimsNothingForAStranger() public {
         vm.warp(UNLOCK_AT);
         address stranger = makeAddr("stranger");
         bytes32[] memory proof = _proof(0);
 
-        vm.prank(stranger);
-        drop.claim(77, leaves[0], proof);
-        (address claimant, bytes32 leaf,) = drop.claimRecord(77);
-        assertEq(claimant, stranger);
-        assertEq(leaf, leaves[0]);
+        uint256[3] memory targets = [uint256(0), 77, 1];
+        for (uint256 i; i < targets.length; ++i) {
+            vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
+            vm.prank(stranger);
+            drop.claim(targets[i], leaves[0], proof);
+            assertFalse(drop.isClaimed(targets[i]));
+        }
 
-        // The same leaf can be recorded again under another index, including its own.
+        // The holder of the leaf is not locked out, and neither is anybody else.
         vm.prank(accounts[0]);
         drop.claim(0, leaves[0], proof);
-        assertTrue(drop.isClaimed(0) && drop.isClaimed(77));
+        vm.prank(accounts[1]);
+        drop.claim(1, leaves[1], _proof(1));
+        (address claimant0,,) = drop.claimRecord(0);
+        (address claimant1,,) = drop.claimRecord(1);
+        assertEq(claimant0, accounts[0]);
+        assertEq(claimant1, accounts[1]);
     }
 
-    /// @dev OpenZeppelin's verify accepts any node of the tree as the "leaf", the root included.
-    function test_knownProperty_innerNodesAndTheRootVerify() public {
+    /// @dev A holder cannot spend its leaf under any index but its own, nor take another holder's index.
+    function test_holderCannotClaimAnotherIndex() public {
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory proof = _proof(0);
+
+        vm.startPrank(accounts[0]);
+        for (uint256 other = 1; other < LEAVES + 3; ++other) {
+            vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
+            drop.claim(other, leaves[0], proof);
+        }
+        // Presenting the other holder's real leaf and proof does not help either.
+        vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
+        drop.claim(1, leaves[1], _proof(1));
+        drop.claim(0, leaves[0], proof);
+        vm.stopPrank();
+
+        for (uint256 other = 1; other < LEAVES + 3; ++other) {
+            assertFalse(drop.isClaimed(other));
+        }
+    }
+
+    function testFuzz_onlyTheHolderOfALeafClaimsIt(uint256 pick, uint256 index, address caller) public {
+        pick = bound(pick, 0, LEAVES - 1);
+        vm.assume(caller != accounts[pick] || index != pick);
+        vm.warp(UNLOCK_AT);
+
+        vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
+        vm.prank(caller);
+        drop.claim(index, leaves[pick], _proof(pick));
+        assertFalse(drop.isClaimed(index));
+    }
+
+    /// @dev OpenZeppelin's verify accepts any node of the tree, the root included, and `verifyLeaf` is that
+    /// bare check. `claim` accepts none of them: a node is not the leaf of any (index, caller).
+    function test_innerNodesAndTheRootDoNotClaim() public {
         vm.warp(UNLOCK_AT);
         bytes32 inner = _hashPair(leaves[0], leaves[1]);
         bytes32[] memory proof = _proof(0);
@@ -285,8 +282,37 @@ contract TimeLockMerkleDropH16ProofsTest is Test {
         assertTrue(drop.verifyLeaf(inner, innerProof));
         assertTrue(drop.verifyLeaf(treeRoot, new bytes32[](0)));
 
-        drop.claim(1000, inner, innerProof);
-        drop.claim(1001, treeRoot, new bytes32[](0));
-        assertTrue(drop.isClaimed(1000) && drop.isClaimed(1001));
+        address[3] memory callers = [makeAddr("stranger"), accounts[0], accounts[1]];
+        for (uint256 i; i < callers.length; ++i) {
+            for (uint256 index; index < 4; ++index) {
+                vm.startPrank(callers[i]);
+                vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
+                drop.claim(index, inner, innerProof);
+                vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
+                drop.claim(index, treeRoot, new bytes32[](0));
+                vm.stopPrank();
+                assertFalse(drop.isClaimed(index));
+            }
+        }
+        assertFalse(drop.leafEncodingFrozen());
+    }
+
+    /// @dev One account squatting a whole range of indices, as in the review's reproduction.
+    function test_nobodySquatsARangeOfIndices() public {
+        vm.warp(UNLOCK_AT);
+        address squatter = makeAddr("squatter");
+        bytes32[] memory proof = _proof(0);
+        uint256 taken;
+        vm.startPrank(squatter);
+        for (uint256 index; index < 256; ++index) {
+            try drop.claim(index, treeRoot, new bytes32[](0)) {
+                ++taken;
+            } catch {}
+            try drop.claim(index, leaves[0], proof) {
+                ++taken;
+            } catch {}
+        }
+        vm.stopPrank();
+        assertEq(taken, 0);
     }
 }
