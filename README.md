@@ -112,16 +112,19 @@ setLeafEncoding(LeafEncoding encoding, uint256 index, address account, bytes32[]
 | `PackedIndexAccount` | `2` | `keccak256(abi.encodePacked(index, account))` (52-byte preimage) |
 | `PackedAccountIndex` | `3` | `keccak256(abi.encodePacked(account, index))` (52-byte preimage) |
 
-`index` is a `uint256` and `account` an `address` in all four. The call is restricted in four ways:
+`index` is a `uint256` and `account` an `address` in all four. The call is restricted in five ways:
 
 - owner only (`OwnableUnauthorizedAccount`);
 - at most once, and never after the first recorded claim (`LeafEncodingAlreadyFrozen()`): a successful
   claim shows the current formula matches the tree, and from then on it cannot change;
 - `(index, account, proof)` must be a real entry of the tree: the contract checks
   `MerkleProof.verify(proof, MERKLE_ROOT, leafFor(encoding, index, account))` and reverts `InvalidProof()`
-  otherwise. The owner cannot select a formula the committed tree was not built with, so the call cannot be
-  used to switch claims off or to point them at other accounts. A refused call changes nothing and may be
-  retried;
+  otherwise. A refused call changes nothing and may be retried;
+- the sample must be unambiguous: `index <= SAMPLE_FIELD_BOUNDARY` (`2**96 - 1`) and
+  `uint160(account) > SAMPLE_FIELD_BOUNDARY`, else `AmbiguousSample()`, checked before the proof. See
+  "Why the sample is bounded" below. Any ordinary entry qualifies (a small index, a normal 20-byte
+  address); if the entry at hand does not, use another entry of the tree. The bounds apply to this sample
+  only: `claim` accepts any index and any caller;
 - it changes only the formula. The root, the window, the records and the claim rules stay as they are.
 
 It emits `LeafEncodingSet(encoding)`. It is not tied to the clock, so a contract deployed late can still
@@ -132,6 +135,23 @@ so a leaf can never coincide with the root or an inner node (single keccak256 ha
 Formulas that do not have both properties (a leaf of the account alone, a single hash of
 `abi.encode(index, account)`, an opaque leaf) are deliberately not offered: they would reopen the defects
 this revision closes.
+
+**Why the sample is bounded.** The two field orders of a formula hash the same bytes when the fields are
+swapped: `abi.encode(index, account)` equals `abi.encode(address(uint160(index)), uint256(uint160(account)))`,
+and the 52 packed bytes `bytes32(index) ++ bytes20(account)` can be split again as
+`bytes20(account') ++ bytes32(index')`. A real entry of the tree, with its real proof, therefore also
+verifies under the *other* order if it is passed the other way round. Before this revision such a call
+selected and froze a formula the tree was not built with, and every holder then got `InvalidProof()` for
+the whole window (review finding `72cab78b…`). With the bounds, a sample that is accepted, read in the
+other order, always falls outside them, so only one reading of an entry can be accepted. What follows:
+
+- For a tree whose indices are all at most `2**96 - 1`, the owner cannot select a formula the tree was not
+  built with, by mistake or on purpose, so the call cannot be used to switch claims off or to point them at
+  other accounts. This holds whatever the accounts are.
+- A tree that contains an entry with an index above `2**96 - 1` is outside that guarantee: the bytes of
+  such an entry can be a well-formed entry of another formula too, and nothing on chain can tell which was
+  meant. No realistic index list reaches that size; if the tree uses the default formula the owner should
+  simply not call `setLeafEncoding` at all.
 
 **If the tree fits none of the four.** Then no claim can succeed on this contract, for anyone, and nothing
 can be forged either. The contract is immutable, so the remedy is to rebuild the tree with one of the
@@ -167,14 +187,16 @@ if more ETH arrives later.
 ## Administrative powers and trust assumptions
 
 - The owner can do two things. (1) Sweep the vault's ETH once the window has closed. (2) Select the leaf
-  formula, once, before any claim, and only a formula proven against `MERKLE_ROOT` with a real entry of the
-  tree. The owner cannot pause, cannot change the root or the times, cannot claim on anyone's behalf,
+  formula, once, before any claim, and only a formula proven against `MERKLE_ROOT` with a real,
+  unambiguous entry of the tree (index at most `2**96 - 1`, account above it). The owner cannot pause, cannot change the root or the times, cannot claim on anyone's behalf,
   cannot undo or alter a claim, cannot move ETH before `EXPIRES_AT`, and cannot change the formula after a
   claim has been recorded or after having set it.
 - Power (2) is not in the brief, which asks for no admin beyond the sweep. It exists because the leaf
   formula is a value only the requester has and the question could not be answered before this build; see
   "Decisions made in this revision". It is the narrowest form found: unused if the default fits, single
-  use, self-checking, and dead after the first claim.
+  use, self-checking, and dead after the first claim. For a tree with indices up to `2**96 - 1` it cannot
+  select a formula the tree was not built with; see "Why the sample is bounded" for the one case outside
+  that.
 - Whoever built the tree decides who can claim: the contract trusts `MERKLE_ROOT`. A tree that contains
   the same index twice lets only the first of those holders claim it.
 - Ownership can be handed over in two steps (`transferOwnership` then `acceptOwnership` by the new owner),
@@ -201,6 +223,7 @@ decided here.
 | A real `(leaf, proof)` was bound to neither index nor caller, so it could be copied ahead of the claimant or replayed under other indices | Same check | The leaf is recomputed from the index and the caller, so a proof is worth something to exactly one address at exactly one index |
 | The leaf formula behind `MERKLE_ROOT` is not in the brief and the tree was not supplied | Default to the OpenZeppelin `StandardMerkleTree` formula for `[uint256 index, address account]`; let the owner select one of three other index-and-account formulas once, before any claim, proven with a real entry | The default is the formula that goes with the `MerkleProof.verify` the brief names, and the one the review proposed and its proofs use. Hard-coding a guess in an immutable contract with a 24-hour window would make a wrong guess unrecoverable; requiring an owner call before any claim works would make a missed call fatal. A default plus a self-checking one-time choice avoids both |
 | The brief says "no global admin beyond post-expiry `sweepAfterExpiry`" | `setLeafEncoding` is added anyway, as narrowly as possible | A value only the requester holds is the owner's to set once after launch; that rule of the network takes precedence over the brief where they conflict. The setter cannot disable, redirect or reopen claims |
+| `setLeafEncoding` accepted a real entry with its two fields swapped, so the owner's one call could select and freeze a formula the tree was not built with and lock every holder out (review `72cab78b…`, medium; reproduced) | The sample must have `index <= 2**96 - 1` and `uint160(account) > 2**96 - 1`, else `AmbiguousSample()`, before the Merkle check | Of the two readings of one preimage at most one is inside those bounds, so the swapped reading is always refused. The setter is kept rather than removed because the formula behind the root is still not known; the review offered this fix as the one that keeps the design. `claim` is unchanged |
 | `sweepAfterExpiry(address(this))` logged a sweep that moved nothing (review, low) | Reverts `SweepToSelf()` | An indexer would have read the vault as emptied |
 | `LAUNCH_OWNER` is not in the brief's text (review, low) | Unchanged; provenance documented under "Deployment parameters" | It is the owner the launch terms state for this launch, and zero constructor arguments leave no other way to install it |
 
@@ -232,6 +255,12 @@ Remaining properties of the interface, unchanged:
   outside Solidity and against independent re-implementations; the default claiming with no owner action;
   `setLeafEncoding` for each formula, owner only, once only, refused after the first claim, refused for
   every formula the tree was not built with, at any time; the binding under each formula.
+- `test/TimeLockMerkleDropH16.sample.t.sol`: the bounds on the `setLeafEncoding` sample. The swapped
+  reading of an entry is the same leaf under the other order (fuzz, all four formulas) and is always
+  outside the bounds; the two reported cases (standard and packed) are refused and the holders still
+  claim; for fuzzed two-entry trees of every formula no swapped or mismatched sample selects anything,
+  the right formula still can be selected and both holders claim; the exact edges `2**96 - 1` and `2**96`;
+  real entries outside the bounds are refused and another entry still works; claims are not bounded.
 - `test/TimeLockMerkleDropH16.invariant.t.sol`: a stateful handler over a 64-entry tree (claims by holders
   and by non-holders with real proofs, leaves moved to other indices, the root and inner nodes, made-up
   leaves, funding, owner and stranger sweeps, time steps that land on each boundary second) with
@@ -289,8 +318,11 @@ and call these views on the deployed contract (they work at any time):
 1. `leafOf(index, account)` must equal the entry's leaf in the tree, and `verifyLeaf(thatLeaf, proof)` must
    return `true`. If both hold, the default fits and there is nothing to do.
 2. Otherwise, try `leafFor(1, index, account)`, `leafFor(2, …)`, `leafFor(3, …)`. If one equals the entry's
-   leaf, call `setLeafEncoding` with that number and the entry. The call itself re-checks the proof, so a
-   wrong choice reverts and changes nothing.
+   leaf, call `setLeafEncoding` with that number and the entry, with `index` and `account` in the argument
+   positions of the function whatever order the formula hashes them in. The call itself re-checks the
+   proof, and refuses with `AmbiguousSample()` an entry whose index is above `2**96 - 1` or whose account
+   is not (which is also what the two arguments passed the wrong way round look like), so a wrong choice
+   reverts and changes nothing.
 3. If none matches, this contract cannot serve that tree: see "If the tree fits none of the four".
 
 Responsibilities, by party:

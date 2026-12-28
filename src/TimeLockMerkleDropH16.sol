@@ -20,7 +20,8 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
 /// not upgradeable, uses no proxy and no delegatecall. The owner can do two things: `sweepAfterExpiry`,
 /// which collects any native ETH that was sent here, strictly once the window has closed; and
 /// `setLeafEncoding`, once and only before the first claim, to select which of a fixed list of leaf
-/// formulas the committed tree was built with, and only a formula it proves against `MERKLE_ROOT`.
+/// formulas the committed tree was built with, and only a formula it proves against `MERKLE_ROOT` with an
+/// entry that cannot be read in the other field order.
 contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
     // ---------------------------------------------------------------------------------------------
     // Constants
@@ -43,6 +44,10 @@ contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
     address public constant LAUNCH_OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
 
     string private constant SYMBOL = "TLMD16";
+
+    /// @notice Largest index `setLeafEncoding` accepts in its sample entry, and the value the sample's
+    /// account must exceed (as a number). See `setLeafEncoding`.
+    uint256 public constant SAMPLE_FIELD_BOUNDARY = type(uint96).max;
 
     /// @notice How the leaf of a claim is computed from its index and its claimant. Every formula binds
     /// both, and none hashes a 64-byte preimage in a single round, so a leaf can never be the root or an
@@ -117,6 +122,9 @@ contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
     error SweepToSelf();
     /// @notice The sweep recipient refused the ETH.
     error SweepFailed();
+    /// @notice The sample entry given to `setLeafEncoding` could be read with its two fields swapped:
+    /// its index is above `SAMPLE_FIELD_BOUNDARY`, or its account is not above it.
+    error AmbiguousSample();
     /// @notice The leaf formula was already selected by the owner, or a claim has already been recorded.
     error LeafEncodingAlreadyFrozen();
     /// @notice Ownership cannot be renounced: it would strand any ETH held for the post-expiry sweep.
@@ -233,13 +241,26 @@ contract TimeLockMerkleDropH16 is Ownable2Step, ReentrancyGuard {
     /// and only while no claim has been recorded. Not needed if the tree uses the default formula.
     /// @dev The brief fixes `MERKLE_ROOT` but not how a leaf is computed, so the formula is the one value
     /// left to the owner. The owner cannot pick freely: (`index`, `account`, `proof`) must be a real entry
-    /// of the tree, proven here against `MERKLE_ROOT` under `encoding`. A formula the committed tree was
-    /// not built with cannot be selected, so this cannot be used to disable or redirect claims.
+    /// of the tree, proven here against `MERKLE_ROOT` under `encoding`.
+    ///
+    /// The sample must also be unambiguous: `index <= SAMPLE_FIELD_BOUNDARY` (2**96 - 1) and
+    /// `uint160(account) > SAMPLE_FIELD_BOUNDARY`, else `AmbiguousSample`. Without that, one entry could
+    /// be presented in the other field order, because the two orders of a formula hash the same bytes when
+    /// the fields are swapped: abi.encode(index, account) == abi.encode(address(uint160(index)),
+    /// uint256(uint160(account))), and the 52 packed bytes bytes32(index) ++ bytes20(account) can be split
+    /// again as bytes20(account') ++ bytes32(index'). A sample inside the bounds, read in the other order,
+    /// always falls outside them, so only one reading of an entry is ever accepted.
+    ///
+    /// Consequence: for a tree whose indices are all at most 2**96 - 1, a formula the tree was not built
+    /// with cannot be selected, so this cannot be used to disable or redirect claims. (A tree holding an
+    /// entry with a larger index is outside that guarantee: such an entry is itself a valid entry of
+    /// another formula.) The bounds restrict the sample only; `claim` accepts any index and any caller.
     function setLeafEncoding(LeafEncoding encoding, uint256 index, address account, bytes32[] calldata proof)
         external
         onlyOwner
     {
         if (leafEncodingFrozen) revert LeafEncodingAlreadyFrozen();
+        if (index > SAMPLE_FIELD_BOUNDARY || uint160(account) <= SAMPLE_FIELD_BOUNDARY) revert AmbiguousSample();
         if (!verifyLeaf(leafFor(encoding, index, account), proof)) revert InvalidProof();
 
         leafEncoding = encoding;

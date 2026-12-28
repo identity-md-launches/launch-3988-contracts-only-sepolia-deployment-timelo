@@ -115,18 +115,41 @@ contract TimeLockMerkleDropH16EncodingTest is MerkleFixture {
         assertEq(drop.leafOf(index, account), _leaf(index, account));
     }
 
-    /// @dev Under every formula a leaf changes with the index and with the account.
+    /// @dev Under every formula a leaf changes with the index and with the account. Two formulas give the
+    /// same (index, account) different leaves, except where their preimages are the same bytes: the two
+    /// orders of one family coincide for the few values that read the same both ways (for the standard
+    /// pair exactly when index == uint160(account), e.g. index 1 and address(1)). Then the formulas agree on
+    /// that entry, which is harmless; what matters is the swapped reading of an entry, covered in
+    /// TimeLockMerkleDropH16.sample.t.sol.
     function testFuzz_everyFormulaBindsIndexAndAccount(uint256 index, uint256 otherIndex, address a, address b) public {
         vm.assume(index != otherIndex && a != b);
         TimeLockMerkleDropH16 drop = new TimeLockMerkleDropH16();
+        bytes[4] memory preimages =
+            [abi.encode(index, a), abi.encode(a, index), abi.encodePacked(index, a), abi.encodePacked(a, index)];
+        assertEq(preimages[0].length, 64);
+        assertEq(preimages[2].length, 52);
+        assertEq(keccak256(preimages[0]) == keccak256(preimages[1]), index == uint256(uint160(a)));
         for (uint256 e; e < ENCODINGS; ++e) {
             bytes32 leaf = drop.leafFor(_encoding(e), index, a);
             assertTrue(leaf != drop.leafFor(_encoding(e), otherIndex, a));
             assertTrue(leaf != drop.leafFor(_encoding(e), index, b));
             for (uint256 other = e + 1; other < ENCODINGS; ++other) {
-                assertTrue(leaf != drop.leafFor(_encoding(other), index, a));
+                bool samePreimage = keccak256(preimages[e]) == keccak256(preimages[other]);
+                assertEq(leaf == drop.leafFor(_encoding(other), index, a), samePreimage);
             }
         }
+    }
+
+    /// @dev The case the fuzzer may or may not draw, pinned: where an entry reads the same in both orders,
+    /// the two orders give the same leaf; the standard and the packed family never do.
+    function test_formulasCoincideOnlyOnEntriesThatReadTheSameBothWays() public {
+        TimeLockMerkleDropH16 drop = new TimeLockMerkleDropH16();
+        assertEq(drop.leafFor(_encoding(0), 1, address(1)), drop.leafFor(_encoding(1), 1, address(1)));
+        assertEq(drop.leafFor(_encoding(2), 0, address(0)), drop.leafFor(_encoding(3), 0, address(0)));
+        assertTrue(drop.leafFor(_encoding(2), 1, address(1)) != drop.leafFor(_encoding(3), 1, address(1)));
+        assertTrue(drop.leafFor(_encoding(0), 2, address(1)) != drop.leafFor(_encoding(1), 2, address(1)));
+        assertTrue(drop.leafFor(_encoding(0), 1, address(1)) != drop.leafFor(_encoding(2), 1, address(1)));
+        assertTrue(drop.leafFor(_encoding(1), 0, address(0)) != drop.leafFor(_encoding(3), 0, address(0)));
     }
 
     function test_unknownEncodingIsRejected() public {
@@ -266,6 +289,27 @@ contract TimeLockMerkleDropH16EncodingTest is MerkleFixture {
     ) public {
         TimeLockMerkleDropH16 drop = new TimeLockMerkleDropH16();
         encoding = uint8(bound(encoding, 0, ENCODINGS - 1));
+        vm.assume(!drop.verifyLeaf(drop.leafFor(_encoding(encoding), index, account), proof));
+        // A sample outside the unambiguous range is refused before the proof is even looked at.
+        bool ambiguous = index > type(uint96).max || uint160(account) <= type(uint96).max;
+        vm.expectRevert(
+            ambiguous ? TimeLockMerkleDropH16.AmbiguousSample.selector : TimeLockMerkleDropH16.InvalidProof.selector
+        );
+        vm.prank(OWNER);
+        drop.setLeafEncoding(_encoding(encoding), index, account, proof);
+        _assertState(drop, TimeLockMerkleDropH16.LeafEncoding.StandardIndexAccount, false);
+    }
+
+    /// @dev Same, with the sample kept inside the unambiguous range so that the proof check is what refuses.
+    function testFuzz_productionRootAcceptsNoMadeUpUnambiguousSample(
+        uint8 encoding,
+        uint96 index,
+        address account,
+        bytes32[] memory proof
+    ) public {
+        TimeLockMerkleDropH16 drop = new TimeLockMerkleDropH16();
+        encoding = uint8(bound(encoding, 0, ENCODINGS - 1));
+        account = address(uint160(bound(uint160(account), uint256(type(uint96).max) + 1, type(uint160).max)));
         vm.assume(!drop.verifyLeaf(drop.leafFor(_encoding(encoding), index, account), proof));
         vm.expectRevert(TimeLockMerkleDropH16.InvalidProof.selector);
         vm.prank(OWNER);
